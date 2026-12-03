@@ -1,32 +1,102 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { RawWorkout, CalculatedDayMetric, ReadinessAssessment, UserProfile } from './interfaces/analytics.interface';
+import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class AnalyticsService {
-  
-  //  Обчислення HR max за формулою Танаки
-   
+  constructor(private prisma: PrismaService) {}
+
+  // Зберегти тренування для конкретного користувача в БД
+  async createWorkout(userId: string, dto: { date: string; durationSeconds: number; avgHeartRate: number; maxHeartRate: number }) {
+    return this.prisma.workout.create({
+      data: {
+        date: dto.date,
+        durationSeconds: dto.durationSeconds,
+        avgHeartRate: dto.avgHeartRate,
+        maxHeartRate: dto.maxHeartRate,
+        userId: userId,
+      },
+    });
+  }
+
+  // Видалити тренування за ID з перевіркою власника
+  async deleteWorkout(userId: string, workoutId: string) {
+    const workout = await this.prisma.workout.findUnique({
+      where: { id: workoutId },
+    });
+
+    if (!workout) {
+      throw new NotFoundException('Тренування не знайдено');
+    }
+
+    if (workout.userId !== userId) {
+      throw new ForbiddenException('Ви не маєте прав на видалення цього тренування');
+    }
+
+    return this.prisma.workout.delete({
+      where: { id: workoutId },
+    });
+  }
+
+  // Отримати всю аналітику та тренування для конкретного користувача з БД
+  async getUserAnalytics(userId: string) {
+    // 1. Шукаємо користувача та одразу підтягуємо його тренування
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { workouts: true },
+    });
+
+    if (!user) {
+      throw new NotFoundException('Користувача не знайдено');
+    }
+
+    // Формуємо профіль користувача (якщо вік чи вага не заповнені, ставимо дефолтні значення)
+    const profile: UserProfile = {
+      age: user.age || 30,
+      weightKg: user.weightKg || 75,
+    };
+
+    // 2. Конвертуємо тренування з бази у формат RawWorkout для математичних розрахунків
+    const rawWorkouts: RawWorkout[] = user.workouts.map((w) => ({
+      date: w.date,
+      durationSeconds: w.durationSeconds,
+      avgHeartRate: w.avgHeartRate,
+      maxHeartRate: w.maxHeartRate,
+    }));
+
+    // 3. Викликаємо методи розрахунку
+    const metrics = this.calculateTrainingStressBalance(rawWorkouts, profile);
+    const lastMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
+    const readiness = this.assessIronmanReadiness(lastMetric, profile);
+
+    return {
+      success: true,
+      count: metrics.length,
+      readinessAssessment: readiness,
+      workouts: user.workouts,
+      data: metrics,
+    };
+  }
+
+
+  // Обчислення HR max за формулою Танаки
   private calculateMaxHR(age: number): number {
     return Math.round(208 - 0.7 * age);
   }
 
-  //  розрахунок TSS
-  
+  // Розрахунок TSS
   calculateTSS(workout: RawWorkout, profile: UserProfile): number {
     const maxHR = workout.maxHeartRate || this.calculateMaxHR(profile.age);
     const intensity = workout.avgHeartRate / maxHR;
     const durationHours = workout.durationSeconds / 3600;
 
-    // Коефіцієнт ваги: якщо вага більша за 75 кг, стрес трохи вищий через додаткове навантаження
     const weightFactor = profile.weightKg > 75 ? 1 + (profile.weightKg - 75) * 0.005 : 1;
 
     const tss = durationHours * Math.pow(intensity, 2) * 100 * weightFactor;
     return Math.round(tss);
   }
 
-
-    // Розрахунок послідовності CTL, ATL та TSB
-   
+  // Розрахунок послідовності CTL, ATL та TSB
   calculateTrainingStressBalance(workouts: RawWorkout[], profile: UserProfile): CalculatedDayMetric[] {
     if (workouts.length === 0) return [];
 
@@ -74,9 +144,7 @@ export class AnalyticsService {
     return result;
   }
 
-  
-  //  Оцінка готовності відсотках
-  
+  // Оцінка готовності у відсотках
   assessIronmanReadiness(lastMetric: CalculatedDayMetric, profile: UserProfile): ReadinessAssessment {
     if (!lastMetric) {
       return {
@@ -90,10 +158,8 @@ export class AnalyticsService {
 
     const { ctl, tsb } = lastMetric;
 
-    // Адаптивний цільовий CTL
     const targetCTL = profile.weightKg > 80 ? 105 : 95;
 
-    // 1. Оцінка фітнесу (Максимум 60 балів)
     const fitnessRatio = Math.min(ctl / targetCTL, 1);
     const fitnessScore = Math.round(fitnessRatio * 60);
 
@@ -101,14 +167,11 @@ export class AnalyticsService {
     let status = '';
     let recommendation = '';
 
-    // ГІЛКА 1: Якщо фітнес критично низький (наприклад, CTL < 30)
     if (ctl < 30) {
       formScore = 10;
-      status = 'Низький рівень базової підготовки ';
+      status = 'Низький рівень базової підготовки';
       recommendation = `Ваш накопичений фітнес (CTL = ${ctl}) занадто низький для IRONMAN. Вам необхідно систематично тренуватися і нарощувати обсяги, а не відпочивати.`;
-    } 
-    // ГІЛКА 2: Якщо база набрана (CTL >= 30), оцінюємо свіжість за TSB
-    else {
+    } else {
       if (tsb >= 15 && tsb <= 25) {
         formScore = 40;
         status = 'Пік форми (Оптимально)';
@@ -129,7 +192,7 @@ export class AnalyticsService {
         formScore = 0;
         status = 'Критична втома / Ризик перетренованості ⚠️';
         recommendation = 'Увага! Ваш показник TSB надто низький. Терміново зробіть розвантажувальні дні.';
-      } else { tsb > 25
+      } else { 
         formScore = 15;
         status = 'Втрата тонусу / Задовгий відпочинок';
         recommendation = 'Тривалий простій починає знижувати ваш накопичений фітнес. Проведіть кілька тонізуючих тренувань.';

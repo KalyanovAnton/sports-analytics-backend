@@ -1,23 +1,32 @@
-import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
+import { Body, Controller, Get, Post, Delete, Param, UseGuards, Req, HttpCode, HttpStatus } from '@nestjs/common';
 import { AnalyticsService } from './analytics.service';
-import { CalculateAnalyticsDto } from './dto/calculate-analytics.dto';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard'; // Переконайся, що шлях до твого гарда правильний
 
 @Controller('analytics')
+@UseGuards(JwtAuthGuard) // Закриваємо весь контролер — доступ лише з валідним JWT-токеном
 export class AnalyticsController {
   constructor(private readonly analyticsService: AnalyticsService) {}
 
-  @Post('calculate')
-  @HttpCode(HttpStatus.OK)
-  calculateMetrics(@Body() dto: CalculateAnalyticsDto) {
-    const metrics = this.analyticsService.calculateTrainingStressBalance(dto.workouts, dto.userProfile);
-    const lastMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
-    const readiness = this.analyticsService.assessIronmanReadiness(lastMetric, dto.userProfile);
+  // 1. Отримати всю аналітику, оцінку готовності та список тренувань поточного юзера
+  @Get()
+  async getAnalytics(@Req() req) {
+    const userId = req.user.sub; // ID юзера, який зашитий у токен при логіні
+    return this.analyticsService.getUserAnalytics(userId);
+  }
 
-    return {
-      success: true,
-      count: metrics.length,
-      readinessAssessment: readiness,
-      data: metrics,
-    };
+  // 2. Додати нове тренування в базу для поточного юзера
+  @Post('workouts')
+  @HttpCode(HttpStatus.CREATED)
+  async addWorkout(@Req() req, @Body() dto: { date: string; durationSeconds: number; avgHeartRate: number; maxHeartRate: number }) {
+    const userId = req.user.sub;
+    return this.analyticsService.createWorkout(userId, dto);
+  }
+
+  // 3. Видалити тренування за його ID (з перевіркою, чи воно належить поточному юзеру)
+  @Delete('workouts/:id')
+  @HttpCode(HttpStatus.OK)
+  async removeWorkout(@Req() req, @Param('id') workoutId: string) {
+    const userId = req.user.sub;
+    return this.analyticsService.deleteWorkout(userId, workoutId);
   }
 }

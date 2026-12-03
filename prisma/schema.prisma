@@ -7,11 +7,23 @@ generator client {
 }
 
 model User {
-  id        String   @id @default(uuid())
-  email     String   @unique
+  id        String    @id @default(uuid())
+  email     String    @unique
   password  String
   age       Int?
   weightKg  Float?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  workouts  Workout[] 
+}
+
+model Workout {
+  id              String   @id @default(uuid())
+  date            String
+  durationSeconds Int
+  avgHeartRate    Int
+  maxHeartRate    Int
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt       DateTime @default(now())
 }
