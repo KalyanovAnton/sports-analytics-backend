@@ -6,8 +6,8 @@ import { JwtModule } from '@nestjs/jwt';
 @Module({
   imports: [
     JwtModule.register({
-      global: true, // робимо глобальним для модуля auth
-      secret: 'SUPER_SECRET_KEY_TRIATHLON_2026', // поки що використаємо такий ключ
+      global: true,
+      secret: 'SUPER_SECRET_KEY_TRIATHLON_2026',
       signOptions: { expiresIn: '1d' }, // токен діятиме 1 день
     }),
   ],

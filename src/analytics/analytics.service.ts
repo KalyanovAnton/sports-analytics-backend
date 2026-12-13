@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 export class AnalyticsService {
   constructor(private prisma: PrismaService) {}
 
-  // Зберегти тренування для конкретного користувача в БД
+  // Створення запису тренування для поточного користувача
   async createWorkout(userId: string, dto: { date: string; durationSeconds: number; avgHeartRate: number; maxHeartRate: number }) {
     return this.prisma.workout.create({
       data: {
@@ -19,7 +19,7 @@ export class AnalyticsService {
     });
   }
 
-  // Видалити тренування за ID з перевіркою власника
+  // Видалення тренування з перевіркою існування та прав власника
   async deleteWorkout(userId: string, workoutId: string) {
     const workout = await this.prisma.workout.findUnique({
       where: { id: workoutId },
@@ -38,25 +38,27 @@ export class AnalyticsService {
     });
   }
 
-  // Отримати всю аналітику та тренування для конкретного користувача з БД
+  // Основний метод: збирає профіль + тренування, рахує метрики та готовність
   async getUserAnalytics(userId: string) {
-    // 1. Шукаємо користувача та одразу підтягуємо його тренування
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      include: { workouts: true },
+      include: {
+        workouts: {
+          orderBy: { date: 'asc' },
+        },
+      },
     });
 
     if (!user) {
       throw new NotFoundException('Користувача не знайдено');
     }
 
-    // Формуємо профіль користувача (якщо вік чи вага не заповнені, ставимо дефолтні значення)
+    // Дефолтні значення потрібні, якщо користувач ще не заповнив профіль
     const profile: UserProfile = {
-      age: user.age || 30,
-      weightKg: user.weightKg || 75,
+      age: user.age ?? 30,
+      weightKg: user.weightKg ?? 75,
     };
 
-    // 2. Конвертуємо тренування з бази у формат RawWorkout для математичних розрахунків
     const rawWorkouts: RawWorkout[] = user.workouts.map((w) => ({
       date: w.date,
       durationSeconds: w.durationSeconds,
@@ -64,7 +66,6 @@ export class AnalyticsService {
       maxHeartRate: w.maxHeartRate,
     }));
 
-    // 3. Викликаємо методи розрахунку
     const metrics = this.calculateTrainingStressBalance(rawWorkouts, profile);
     const lastMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
     const readiness = this.assessIronmanReadiness(lastMetric, profile);
@@ -78,28 +79,31 @@ export class AnalyticsService {
     };
   }
 
-
-  // Обчислення HR max за формулою Танаки
+  // Формула Танаки для оцінки максимального пульсу за віком
   private calculateMaxHR(age: number): number {
     return Math.round(208 - 0.7 * age);
   }
 
-  // Розрахунок TSS
+  // Розрахунок навантаження тренування (TSS) за пульсом, тривалістю та вагою
   calculateTSS(workout: RawWorkout, profile: UserProfile): number {
     const maxHR = workout.maxHeartRate || this.calculateMaxHR(profile.age);
+    if (!maxHR || maxHR <= 0 || workout.avgHeartRate <= 0 || workout.durationSeconds <= 0) {
+      return 0;
+    }
+
     const intensity = workout.avgHeartRate / maxHR;
     const durationHours = workout.durationSeconds / 3600;
-
     const weightFactor = profile.weightKg > 75 ? 1 + (profile.weightKg - 75) * 0.005 : 1;
 
     const tss = durationHours * Math.pow(intensity, 2) * 100 * weightFactor;
     return Math.round(tss);
   }
 
-  // Розрахунок послідовності CTL, ATL та TSB
+  // Поденний розрахунок CTL (42 дні), ATL (7 днів) та TSB = CTL - ATL по безперервному ряду в UTC
   calculateTrainingStressBalance(workouts: RawWorkout[], profile: UserProfile): CalculatedDayMetric[] {
     if (workouts.length === 0) return [];
 
+    // Агрегуємо TSS по датах, якщо за один день було кілька тренувань
     const tssByDate = new Map<string, number>();
 
     workouts.forEach((w) => {
@@ -108,17 +112,21 @@ export class AnalyticsService {
     });
 
     const sortedWorkoutDates = Array.from(tssByDate.keys()).sort();
-    const startDate = new Date(sortedWorkoutDates[0]);
-    const endDate = new Date(sortedWorkoutDates[sortedWorkoutDates.length - 1]);
+    const [startYear, startMonth, startDay] = sortedWorkoutDates[0].split('-').map(Number);
+    const [endYear, endMonth, endDay] = sortedWorkoutDates[sortedWorkoutDates.length - 1].split('-').map(Number);
+
+    const currentDate = new Date(Date.UTC(startYear, startMonth - 1, startDay));
+    const endDate = new Date(Date.UTC(endYear, endMonth - 1, endDay));
 
     const result: CalculatedDayMetric[] = [];
     let prevCTL = 0;
     let prevATL = 0;
 
+    // Коефіцієнти згладжування для експоненційного середнього (42 і 7 днів)
     const lambdaCTL = 1 - Math.exp(-1 / 42);
     const lambdaATL = 1 - Math.exp(-1 / 7);
 
-    const currentDate = new Date(startDate);
+    // Проходимо кожен календарний день, враховуючи дні без тренувань (dailyTSS = 0)
     while (currentDate <= endDate) {
       const dateStr = currentDate.toISOString().split('T')[0];
       const dailyTSS = tssByDate.get(dateStr) || 0;
@@ -138,14 +146,14 @@ export class AnalyticsService {
       prevCTL = ctl;
       prevATL = atl;
 
-      currentDate.setDate(currentDate.getDate() + 1);
+      currentDate.setUTCDate(currentDate.getUTCDate() + 1);
     }
 
     return result;
   }
 
-  // Оцінка готовності у відсотках
-  assessIronmanReadiness(lastMetric: CalculatedDayMetric, profile: UserProfile): ReadinessAssessment {
+  // Підсумкова оцінка готовності (0–100%): до 60 балів за базу (CTL) і до 40 балів за форму/відновлення (TSB)
+  assessIronmanReadiness(lastMetric: CalculatedDayMetric | null, profile: UserProfile): ReadinessAssessment {
     if (!lastMetric) {
       return {
         readinessPercentage: 0,
@@ -157,9 +165,7 @@ export class AnalyticsService {
     }
 
     const { ctl, tsb } = lastMetric;
-
     const targetCTL = profile.weightKg > 80 ? 105 : 95;
-
     const fitnessRatio = Math.min(ctl / targetCTL, 1);
     const fitnessScore = Math.round(fitnessRatio * 60);
 
@@ -167,36 +173,35 @@ export class AnalyticsService {
     let status = '';
     let recommendation = '';
 
+    // Спочатку перевіряємо критично низьку базу, далі — баланс форми TSB
     if (ctl < 30) {
       formScore = 10;
       status = 'Низький рівень базової підготовки';
       recommendation = `Ваш накопичений фітнес (CTL = ${ctl}) занадто низький для IRONMAN. Вам необхідно систематично тренуватися і нарощувати обсяги, а не відпочивати.`;
+    } else if (tsb > 25) {
+      formScore = 15;
+      status = 'Втрата тонусу / Задовгий відпочинок';
+      recommendation = 'Тривалий простій починає знижувати ваш накопичений фітнес. Проведіть кілька тонізуючих тренувань.';
+    } else if (tsb >= 15 && tsb <= 25) {
+      formScore = 40;
+      status = 'Пік форми (Оптимально)';
+      recommendation = 'Ваш організм ідеально відновлений і володіє достатнім фітнесом. Ви повністю готові до старту!';
+    } else if (tsb > 5 && tsb < 15) {
+      formScore = 30;
+      status = 'Хороша готовність (Етап підводки)';
+      recommendation = 'Тейперінг проходить добре. Трохи зменшіть навантаження за кілька днів до старту.';
+    } else if (tsb >= -15 && tsb <= 5) {
+      formScore = 20;
+      status = 'Робочий стан / Легка втома';
+      recommendation = 'Ви перебуваєте в робочому режимі підготовки. Продовжуйте тренування за планом.';
+    } else if (tsb < -15 && tsb >= -30) {
+      formScore = 10;
+      status = 'Висока втома (Накопичувальний етап)';
+      recommendation = 'Ви набрали хорошу базу, але втома висока. Переконайтеся, що попереду заплановано дні для відновлення.';
     } else {
-      if (tsb >= 15 && tsb <= 25) {
-        formScore = 40;
-        status = 'Пік форми (Оптимально)';
-        recommendation = 'Ваш організм ідеально відновлений і володіє достатнім фітнесом. Ви повністю готові до старту!';
-      } else if (tsb > 5 && tsb < 15) {
-        formScore = 30;
-        status = 'Хороша готовність (Етап підводки)';
-        recommendation = 'Тейперінг проходить добре. Трохи зменшіть навантаження за кілька днів до старту.';
-      } else if (tsb >= -15 && tsb <= 5) {
-        formScore = 20;
-        status = 'Робочий стан / Легка втома';
-        recommendation = 'Ви перебуваєте в робочому режимі підготовки. Продовжуйте тренування за планом.';
-      } else if (tsb < -15 && tsb >= -30) {
-        formScore = 10;
-        status = 'Висока втома (Накопичувальний етап)';
-        recommendation = 'Ви набрали хорошу базу, але втома висока. Переконайтеся, що попереду заплановано дні для відновлення.';
-      } else if (tsb < -30) {
-        formScore = 0;
-        status = 'Критична втома / Ризик перетренованості ⚠️';
-        recommendation = 'Увага! Ваш показник TSB надто низький. Терміново зробіть розвантажувальні дні.';
-      } else { 
-        formScore = 15;
-        status = 'Втрата тонусу / Задовгий відпочинок';
-        recommendation = 'Тривалий простій починає знижувати ваш накопичений фітнес. Проведіть кілька тонізуючих тренувань.';
-      }
+      formScore = 0;
+      status = 'Критична втома / Ризик перетренованості ⚠️';
+      recommendation = 'Увага! Ваш показник TSB надто низький. Терміново зробіть розвантажувальні дні.';
     }
 
     const estimatedCaloriesBurned = Math.round(profile.weightKg * 110);
